@@ -13,5 +13,5 @@
 > **Acknowledgements**
 > 
 > **Yan Chen** - Whole system design and maintenance  
-> **Dr. Yunmei Liu** - Strategic guidance & Project review
+> **Dr. Yunmei Liu** - Strategic guidance & Project review  
 > This respository is funded and supported by Dr. Yunmei Liu, MIND x AI LAB and ISE Department, University of Louisville.
