@@ -1,4 +1,4 @@
-> **MIND x AI Lab, Industrial & Systems Engineering (ISE) Department, University of Louisville**  
+> **MIND x AI Lab, Industrial & Systems Engineering (ISE), University of Louisville**  
 > Copyright © 2025
 >
 > This respository develops a realistic driving simulator based on Carla.
@@ -13,4 +13,5 @@
 > **Acknowledgements**
 > 
 > **Yan Chen** - Whole system design and maintenance  
+> **Dr. Yunmei Liu** - Strategic guidance & Project review
 > This respository is funded and supported by Dr. Yunmei Liu, MIND x AI LAB and ISE Department, University of Louisville.
