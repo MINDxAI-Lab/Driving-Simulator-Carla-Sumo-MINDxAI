@@ -1,0 +1,17 @@
+# Folders
+log/
+data_validator/
+.vscode/
+.claude/
+__pycache__/
+
+# Python cache
+*.pyc
+*.pyo
+*.pyd
+
+# Specific files
+start_experiment_gui_detached.bat
+minimap_route.png
+minimap_route_scale.png
+eeg_quality_report.csv
