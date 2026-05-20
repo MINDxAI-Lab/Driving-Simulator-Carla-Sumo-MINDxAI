@@ -37,6 +37,6 @@ font = pygame.font.SysFont(None, 24)
 surface.blit(font.render("0.1 mile", True, (255, 255, 255)), (x0, y - 28))
 
 # Save image
-pygame.image.save(surface, "minimap_route_scale.png")
+pygame.image.save(surface, "icon/minimap_route_scale.png")
 pygame.quit()
-print("Saved minimap_route_scale.png")
+print("Saved icon/minimap_route_scale.png")

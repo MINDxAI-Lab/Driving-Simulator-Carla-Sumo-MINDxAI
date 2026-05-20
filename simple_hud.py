@@ -409,8 +409,8 @@ class HUD:
         else:               size = (82, 82)
 
         try:
-            left = pygame.image.load("left_arrow.png").convert_alpha()
-            right = pygame.image.load("right_arrow.png").convert_alpha()
+            left = pygame.image.load("icon/left_arrow.png").convert_alpha()
+            right = pygame.image.load("icon/right_arrow.png").convert_alpha()
         except (pygame.error, FileNotFoundError):
             return None, None, None, None, 0, 0
 
