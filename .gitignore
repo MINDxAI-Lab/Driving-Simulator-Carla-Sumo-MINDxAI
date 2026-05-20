@@ -25,3 +25,6 @@ route_config.json
 # Personal XDF reader scripts — kept locally but not part of the shared repo.
 read_xdf_gui_v2.py
 read_xdf_gui_v5.py
+
+# External disturbance prototype — kept locally but not part of the shared repo.
+external_disturb.py
