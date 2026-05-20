@@ -21,3 +21,7 @@ eeg_quality_report.csv
 # Route Setup tab. simulator_main.py falls back to hardcoded defaults
 # when this is absent, so omitting it from the repo is safe.
 route_config.json
+
+# Personal XDF reader scripts — kept locally but not part of the shared repo.
+read_xdf_gui_v2.py
+read_xdf_gui_v5.py
