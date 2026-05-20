@@ -18,8 +18,10 @@ from __future__ import print_function
 
 
 import glob
+import json
 import os
 import sys
+from pathlib import Path
 
 try:
     sys.path.append(glob.glob('../carla/dist/carla-*%d.%d-%s.egg' % (
@@ -28,6 +30,9 @@ try:
         'win-amd64' if os.name == 'nt' else 'linux-x86_64'))[0])
 except IndexError:
     pass
+
+PROJECT_DIR = Path(__file__).resolve().parent
+ROUTE_CONFIG_PATH = PROJECT_DIR / "route_config.json"
 
 
 # ==============================================================================
@@ -95,13 +100,56 @@ def get_actor_display_name(actor, truncate=250):
     return (name[:truncate - 1] + u'\u2026') if len(name) > truncate else name
 
 
+def choose_minimap_destination(world, preferred_location, max_projection_distance=5.0):
+    carla_map = world.world.get_map()
+    preferred_waypoint = carla_map.get_waypoint(preferred_location)
+    if preferred_waypoint is not None:
+        projected_location = preferred_waypoint.transform.location
+        if projected_location.distance(preferred_location) <= max_projection_distance:
+            return projected_location
+
+    spawn_points = carla_map.get_spawn_points()
+    if spawn_points:
+        player_location = world.player.get_location()
+        farthest_spawn = max(
+            spawn_points,
+            key=lambda transform: transform.location.distance(player_location)
+        )
+        return farthest_spawn.location
+
+    return preferred_location
+
+
 # ==============================================================================
 # -- World ---------------------------------------------------------------------
 # ==============================================================================
 
 
+def _load_route_config(carla_map_name):
+    """Read route_config.json from the project root.
+
+    Returns None if missing/malformed. Skips (returns None) if the configured
+    ``map`` doesn't match the CARLA map currently loaded — keeps the launcher's
+    route from accidentally being applied to a different town.
+    """
+    if not ROUTE_CONFIG_PATH.exists():
+        return None
+    try:
+        cfg = json.loads(ROUTE_CONFIG_PATH.read_text(encoding="utf-8"))
+    except (OSError, json.JSONDecodeError) as exc:
+        print(f"[route_config] Failed to read {ROUTE_CONFIG_PATH}: {exc}")
+        return None
+    configured = cfg.get("map")
+    base = (carla_map_name or "").split("/")[-1]
+    if configured and base and configured != base:
+        print(f"[route_config] Ignoring route — configured for {configured}, "
+              f"current map is {base}.")
+        return None
+    return cfg
+
+
 class World(object):
-    def __init__(self, carla_world, hud, actor_filter):
+    def __init__(self, carla_world, hud, actor_filter, route_config=None):
         self.world = carla_world
         self.hud = hud
         self.player = None
@@ -112,6 +160,7 @@ class World(object):
         self._weather_presets = find_weather_presets()
         self._weather_index = 0
         self._actor_filter = actor_filter
+        self.route_config = route_config
         self.restart()
         self.world.on_tick(hud.on_world_tick)
 
@@ -158,7 +207,7 @@ class World(object):
             blueprint.set_attribute('color', color)
 
         blueprint_library = self.world.get_blueprint_library()
-        ego = blueprint_library.find('vehicle.audi.a2')
+        ego = blueprint_library.find('vehicle.tesla.model3')
         # set identification for ego
         ego.set_attribute('role_name', 'hero')
 
@@ -172,6 +221,14 @@ class World(object):
             preferred_spawn.rotation.roll = 0.0
             preferred_spawn.rotation.pitch = 0.0
             self.destroy()
+        elif self.route_config and "spawn" in self.route_config:
+            sp = self.route_config["spawn"]
+            preferred_spawn = carla.Transform(
+                carla.Location(x=float(sp["x"]),
+                               y=float(sp["y"]),
+                               z=float(sp.get("z", 0.5))),
+                carla.Rotation(yaw=float(sp.get("yaw", 0.0))),
+            )
 
         self.player = self._try_spawn_vehicle(ego, preferred_spawn)
         if self.player is None:
@@ -191,7 +248,7 @@ class World(object):
 
     def switch_vehicle_model(self):
         blueprint_library = self.world.get_blueprint_library()
-        ego = blueprint_library.find('vehicle.audi.a2')
+        ego = blueprint_library.find('vehicle.tesla.model3')
         # get present info
         spawn_point = self.player.get_transform()
         spawn_point.location.z += 2.0
@@ -323,7 +380,11 @@ def game_loop(args):
 
         # 将 logger 传递给 HUD
         hud = HUD(args.width, args.height, logger=logger)
-        world = World(client.get_world(), hud, args.filter)
+
+        # Optional per-run overrides written by experiment_launcher's route editor.
+        carla_world = client.get_world()
+        route_config = _load_route_config(carla_world.get_map().name)
+        world = World(carla_world, hud, args.filter, route_config=route_config)
 
         minimap = Minimap(world)
         minimap_sprite = MinimapSprite(minimap, world.player)
@@ -335,8 +396,30 @@ def game_loop(args):
         all_sprites = pygame.sprite.LayeredUpdates()
         all_sprites.add(minimap_sprite, layer=10)
 
-        destination = carla.Location(x=-50, y=245.0, z=0.0)
-        minimap.set_destination(destination)
+        # Destination + intermediate waypoints come from route_config if present;
+        # otherwise fall back to the historical Town06 finish line.
+        if route_config and "destination" in route_config:
+            d = route_config["destination"]
+            preferred_destination = carla.Location(x=float(d["x"]),
+                                                   y=float(d["y"]),
+                                                   z=float(d.get("z", 0.0)))
+        else:
+            preferred_destination = carla.Location(x=-50, y=245.0, z=0.0)
+        destination = choose_minimap_destination(world, preferred_destination)
+
+        waypoint_locs = []
+        if route_config:
+            for w in route_config.get("waypoints", []):
+                waypoint_locs.append(carla.Location(x=float(w["x"]),
+                                                    y=float(w["y"]),
+                                                    z=float(w.get("z", 0.0))))
+        try:
+            if waypoint_locs:
+                minimap.set_route(destination, waypoint_locs)
+            else:
+                minimap.set_destination(destination)
+        except Exception as exc:
+            logging.warning("minimap route disabled: %s", exc)
 
         controller = DualControl(world, args.autopilot)
 

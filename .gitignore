@@ -4,6 +4,7 @@ data_validator/
 .vscode/
 .claude/
 __pycache__/
+archive/
 
 # Python cache
 *.pyc
@@ -15,3 +16,8 @@ start_experiment_gui_detached.bat
 minimap_route.png
 minimap_route_scale.png
 eeg_quality_report.csv
+
+# Per-user runtime route configuration written by experiment_launcher's
+# Route Setup tab. simulator_main.py falls back to hardcoded defaults
+# when this is absent, so omitting it from the repo is safe.
+route_config.json

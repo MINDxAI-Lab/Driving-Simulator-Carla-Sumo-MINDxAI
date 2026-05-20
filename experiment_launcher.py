@@ -20,6 +20,7 @@ from tkinter import ttk
 PROJECT_DIR = Path(__file__).resolve().parent
 CARLA_ROOT = PROJECT_DIR.parent
 CARLA_UTIL_DIR = CARLA_ROOT / "PythonAPI" / "util"
+CARLA_MAPS_DIR = CARLA_ROOT / "CarlaUE4" / "Content" / "Carla" / "Maps"
 SUMO_DIR = PROJECT_DIR / "Co-Simulation" / "Sumo"
 SUMO_NET_DIR = SUMO_DIR / "util" / "net"
 DEFAULT_MAP = "Town06"
@@ -283,6 +284,7 @@ class ExperimentLauncher(Tk):
         self.map_runner: Optional[ProcessRunner] = None
         self.cosim_runner: Optional[ProcessRunner] = None
         self._closing = False
+        self.map_catalog = self._discover_map_catalog()
 
         self.map_var = StringVar(value=DEFAULT_MAP)
         self.sumo_gui_var = BooleanVar(value=True)
@@ -567,6 +569,28 @@ class ExperimentLauncher(Tk):
             background=border,
         )
 
+        # Notebook (tabbed) — modernized to fit the launcher palette.
+        style.configure(
+            "TNotebook",
+            background=bg,
+            borderwidth=0,
+            tabmargins=(0, 0, 0, 0),
+        )
+        style.configure(
+            "TNotebook.Tab",
+            background=surface_alt,
+            foreground=text_secondary,
+            padding=(20, 10),
+            font=self._font_button,
+            borderwidth=0,
+            focuscolor=surface_alt,
+        )
+        style.map(
+            "TNotebook.Tab",
+            background=[("selected", surface), ("active", "#e3e7f1")],
+            foreground=[("selected", text), ("active", text)],
+        )
+
     def _make_card(self, parent, title: str, subtitle: str = "") -> Frame:
         """A card-style container with a soft border and a title row."""
         wrapper = Frame(parent, background=COLORS["border"])
@@ -613,8 +637,18 @@ class ExperimentLauncher(Tk):
         self.status_dot.pack(side=LEFT, padx=(0, 6))
         ttk.Label(status_pill, textvariable=self.status_var, style="Status.TLabel").pack(side=LEFT)
 
+        # Tabbed content area. "Run" hosts the original launcher controls and
+        # output console; "Route Setup" hosts the embedded RoutePanel.
+        notebook = ttk.Notebook(root)
+        notebook.pack(fill=BOTH, expand=True)
+        self._notebook = notebook
+
+        run_tab = ttk.Frame(notebook, padding=(0, 12, 0, 0))
+        notebook.add(run_tab, text="Run")
+        run_tab.columnconfigure(0, weight=1)
+
         # Launch Setup card
-        setup_card = self._make_card(root, "Launch Setup", "Map, Python runtime, and SUMO mode")
+        setup_card = self._make_card(run_tab, "Launch Setup", "Map, Python runtime, and SUMO mode")
         setup_card.pack(fill=X)
         setup_body = setup_card.body  # type: ignore[attr-defined]
         setup_body.columnconfigure(7, weight=1)
@@ -625,10 +659,11 @@ class ExperimentLauncher(Tk):
             textvariable=self.map_var,
             values=self._discover_maps(),
             state="readonly",
-            width=16,
+            width=28,
         )
         self.map_combo.grid(row=0, column=1, sticky="w", padx=(10, 22))
-        self.map_combo.bind("<<ComboboxSelected>>", lambda _event: self._refresh_command_preview())
+        self.map_combo.bind("<<ComboboxSelected>>",
+                            lambda _event: self._on_map_changed())
 
         ttk.Checkbutton(
             setup_body,
@@ -654,7 +689,7 @@ class ExperimentLauncher(Tk):
         self._help_button(setup_body, "runtime").grid(row=0, column=8, sticky="e")
 
         # Actions row
-        action_frame = ttk.Frame(root)
+        action_frame = ttk.Frame(run_tab)
         action_frame.pack(fill=X, pady=(14, 14))
 
         self.switch_button = ttk.Button(action_frame, text="Switch Map", command=self.switch_map)
@@ -687,7 +722,7 @@ class ExperimentLauncher(Tk):
                    command=self.clear_output).pack(side=RIGHT)
 
         # Two-column options row (Co-Simulation + SUMO Output)
-        options_frame = ttk.Frame(root)
+        options_frame = ttk.Frame(run_tab)
         options_frame.pack(fill=X, pady=(0, 14))
         options_frame.columnconfigure(0, weight=1)
         options_frame.columnconfigure(1, weight=1)
@@ -775,7 +810,7 @@ class ExperimentLauncher(Tk):
         self._help_button(output_options, "no_step_log").grid(row=4, column=1, sticky="w", pady=(12, 0))
 
         # Command preview card (dark style)
-        preview_wrapper = Frame(root, background=COLORS["border"])
+        preview_wrapper = Frame(run_tab, background=COLORS["border"])
         preview_wrapper.pack(fill=X, pady=(0, 14))
         preview_inner = ttk.Frame(preview_wrapper, style="Card.TFrame", padding=(16, 12, 16, 14))
         preview_inner.pack(fill=BOTH, expand=True, padx=1, pady=1)
@@ -812,7 +847,7 @@ class ExperimentLauncher(Tk):
         self.preview_text.configure(state="disabled")
 
         # Output console card (light style)
-        output_wrapper = Frame(root, background=COLORS["border"])
+        output_wrapper = Frame(run_tab, background=COLORS["border"])
         output_wrapper.pack(fill=BOTH, expand=True)
         output_inner = ttk.Frame(output_wrapper, style="Card.TFrame", padding=(16, 12, 16, 16))
         output_inner.pack(fill=BOTH, expand=True, padx=1, pady=1)
@@ -861,6 +896,29 @@ class ExperimentLauncher(Tk):
         self.output_text.tag_configure("warn", foreground=COLORS["console_warn"])
         self.output_text.tag_configure("error", foreground=COLORS["console_error"])
         self.output_text.tag_configure("info", foreground=COLORS["console_fg"])
+
+        # --- Route Setup tab (embedded route editor) ---
+        try:
+            from route_planner_ui import RoutePanel
+        except ImportError as exc:
+            # If the module is missing for any reason, fall back to a stub tab
+            # so the launcher still loads. Route configuration just won't work.
+            route_tab = ttk.Frame(self._notebook, padding=(0, 12, 0, 0))
+            self._notebook.add(route_tab, text="Route Setup")
+            ttk.Label(route_tab, style="BgMuted.TLabel",
+                      text=f"Route editor unavailable: {exc}").pack(pady=20)
+            self.route_panel = None
+        else:
+            route_tab = ttk.Frame(self._notebook, padding=(0, 12, 0, 0))
+            self._notebook.add(route_tab, text="Route Setup")
+            # The panel discovers the loaded town from CARLA itself — no
+            # map_name from the launcher's combo (which reflects user intent,
+            # not what the server has loaded).
+            self.route_panel = RoutePanel(
+                route_tab,
+                on_save=self._on_route_saved,
+            )
+            self.route_panel.pack(fill=BOTH, expand=True)
 
     def _help_button(self, parent, key: str, on_surface: bool = True):
         title, body = HELP_TEXTS[key]
@@ -925,14 +983,86 @@ class ExperimentLauncher(Tk):
         if selected:
             self.sumo_output_dir_var.set(selected)
 
+    def _on_map_changed(self) -> None:
+        """Hook invoked when the user picks a new map in the Run tab.
+
+        Only refreshes the command preview. The Route Setup panel tracks the
+        **server's** loaded map (not the dropdown), so it isn't reloaded here —
+        that happens after Switch Map completes successfully.
+        """
+        self._refresh_command_preview()
+
+    def _on_route_saved(self, cfg: dict) -> None:
+        """Called by RoutePanel after a successful save to route_config.json."""
+        n_wp = len(cfg.get("waypoints", []))
+        bits = []
+        bits.append("spawn ✓" if "spawn" in cfg else "spawn ✗")
+        bits.append("dest ✓" if "destination" in cfg else "dest ✗")
+        bits.append(f"{n_wp} waypoint{'s' if n_wp != 1 else ''}")
+        self._set_status(f"Route saved ({', '.join(bits)})", "ok")
+
     def _discover_maps(self) -> tuple[str, ...]:
-        maps = set()
+        if hasattr(self, "map_catalog"):
+            return tuple(sorted(self.map_catalog.keys(), key=str.lower))
+        return (DEFAULT_MAP,)
+
+    def _discover_map_catalog(self) -> dict[str, dict[str, Optional[str]]]:
+        catalog: dict[str, dict[str, Optional[str]]] = {}
+
+        def add_entry(display_name: str, carla_arg: str, sumo_name: Optional[str]) -> None:
+            if display_name in catalog and catalog[display_name]["carla_arg"] != carla_arg:
+                display_name = carla_arg
+            catalog[display_name] = {
+                "carla_arg": carla_arg,
+                "sumo_name": sumo_name,
+            }
+
+        if CARLA_MAPS_DIR.exists():
+            for map_file in CARLA_MAPS_DIR.rglob("*.umap"):
+                relative_path = map_file.relative_to(CARLA_MAPS_DIR)
+                parts = set(relative_path.parts[:-1])
+                if parts & {"Sublevels", "Nav", "TM", "OpenDrive"}:
+                    continue
+
+                map_name = map_file.stem
+                if "_Tile_" in map_name or map_name.endswith("_Opt") or map_name.endswith("_BuiltData"):
+                    continue
+
+                is_main_town_map = map_name.startswith("Town") and (
+                    len(relative_path.parts) == 1 or map_file.parent.name == map_name
+                )
+                is_utility_map = map_name in {"OpenDriveMap", "EmptyMap"}
+                if not is_main_town_map and not is_utility_map:
+                    continue
+
+                carla_arg = relative_path.with_suffix("").as_posix()
+                display_name = map_name
+                sumo_name = map_name if carla_arg == map_name and (SUMO_NET_DIR / map_name).exists() else None
+                add_entry(display_name, carla_arg, sumo_name)
+
         if SUMO_NET_DIR.exists():
             for child in SUMO_NET_DIR.iterdir():
                 if child.is_dir() and child.name.startswith("Town"):
-                    maps.add(child.name)
-        maps.add(DEFAULT_MAP)
-        return tuple(sorted(maps))
+                    add_entry(
+                        child.name,
+                        catalog.get(child.name, {}).get("carla_arg", child.name),
+                        child.name,
+                    )
+
+        if DEFAULT_MAP not in catalog:
+            add_entry(DEFAULT_MAP, DEFAULT_MAP, DEFAULT_MAP if (SUMO_NET_DIR / DEFAULT_MAP).exists() else None)
+
+        return catalog
+
+    def _selected_map_entry(self) -> dict[str, Optional[str]]:
+        selected = self.map_var.get()
+        return self.map_catalog.get(selected, {"carla_arg": selected, "sumo_name": selected})
+
+    def _selected_carla_map_arg(self) -> str:
+        return self._selected_map_entry().get("carla_arg") or self.map_var.get()
+
+    def _selected_sumo_map_name(self) -> Optional[str]:
+        return self._selected_map_entry().get("sumo_name")
 
     def _quote_cmd_arg(self, value: str) -> str:
         return subprocess.list2cmdline([value])
@@ -1002,11 +1132,11 @@ class ExperimentLauncher(Tk):
         return ["python", "-u", str(script)] + args
 
     def _map_command(self) -> tuple[list[str], Path]:
-        command = self._script_command(CARLA_UTIL_DIR / "config.py", ["--map", self.map_var.get()])
+        command = self._script_command(CARLA_UTIL_DIR / "config.py", ["--map", self._selected_carla_map_arg()])
         return command, CARLA_UTIL_DIR
 
     def _cosim_command(self) -> tuple[list[str], Path]:
-        map_name = self.map_var.get()
+        map_name = self._selected_sumo_map_name() or self.map_var.get().replace("\\", "/").split("/")[-1]
         sumo_cfg = SUMO_NET_DIR / map_name / f"{map_name}.sumocfg"
         args = [str(sumo_cfg.relative_to(SUMO_DIR))]
         if self.sumo_gui_var.get():
@@ -1073,7 +1203,14 @@ class ExperimentLauncher(Tk):
                 messagebox.showerror("Invalid step length", "Step length must be greater than 0.")
                 return False
 
-            map_name = self.map_var.get()
+            map_name = self._selected_sumo_map_name()
+            if map_name is None:
+                messagebox.showerror(
+                    "Missing SUMO config",
+                    f"{self.map_var.get()} can be loaded in CARLA, but no matching SUMO net folder was found.",
+                )
+                return False
+
             sumo_cfg = SUMO_NET_DIR / map_name / f"{map_name}.sumocfg"
             if not sumo_cfg.exists():
                 messagebox.showerror(
@@ -1157,6 +1294,11 @@ class ExperimentLauncher(Tk):
     ) -> None:
         if returncode == 0:
             self._set_status(f"Map switched to {self.map_var.get()}.", "ok")
+            # CARLA has a new town loaded — refresh the route editor so its
+            # canvas reflects whatever is actually on the server.
+            panel = getattr(self, "route_panel", None)
+            if panel is not None:
+                panel.reload_from_carla()
             if on_success is not None:
                 on_success()
         else:

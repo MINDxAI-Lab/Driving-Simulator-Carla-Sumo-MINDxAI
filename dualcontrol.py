@@ -111,10 +111,10 @@ class DualControl:
             world.camera_manager.toggle_camera()
         elif event.button == 3:
             world.next_weather()
-        elif event.button == 4:            # 左灯
-            self._toggle_light(world.player, carla.VehicleLightState.LeftBlinker)
-        elif event.button == 5:            # 右灯
-            self._toggle_light(world.player, carla.VehicleLightState.RightBlinker)
+        elif event.button == 5:            # 左转向灯
+            self._toggle_light(world, carla.VehicleLightState.LeftBlinker, "Left")
+        elif event.button == 4:            # 右转向灯
+            self._toggle_light(world, carla.VehicleLightState.RightBlinker, "Right")
         elif event.button == 6:
             world.hud.help.toggle()
 
@@ -127,23 +127,29 @@ class DualControl:
             world.camera_manager.next_sensor()
 
 
-    def _toggle_light(self, vehicle: carla.Vehicle,
-                      blinker: carla.VehicleLightState) -> None:
-        """turn signals (still not working, under debug)"""
-        POSITION = carla.VehicleLightState.Position
-        curr = int(self._lights)
+    def _toggle_light(self, world,
+                      blinker: carla.VehicleLightState,
+                      side_label: str) -> None:
+        """Toggle one turn signal.
 
-        if curr & int(blinker):                # 已经亮着 → 关掉
-            curr &= ~int(blinker)
-            # 如果左右灯都灭了，就把示廓灯也关掉
-            if not curr & (int(carla.VehicleLightState.LeftBlinker) |
-                           int(carla.VehicleLightState.RightBlinker)):
-                curr &= ~int(POSITION)
-        else:                                   # 目前没亮 → 打开
-            curr |= int(blinker) | int(POSITION)
+        Reads the vehicle's current light state directly (instead of the
+        cached ``self._lights``) so a respawn or ``switch_vehicle_model()``
+        doesn't leave the cache stale and break toggling. The driver feedback
+        is rendered by HUD as a dashboard arrow icon (see simple_hud.py).
 
-        self._lights = carla.VehicleLightState(curr)
-        vehicle.set_light_state(self._lights)
+        Only the requested blinker bit is touched — Position, LowBeam, Brake,
+        etc. are left exactly as they were so turning a signal on doesn't
+        light up unrelated lamps.
+        """
+        del side_label  # accepted for call-site clarity; HUD reads state directly
+        vehicle = world.player
+
+        curr = int(vehicle.get_light_state())
+        curr ^= int(blinker)  # flip just the blinker bit
+
+        new_state = carla.VehicleLightState(curr)
+        self._lights = new_state
+        vehicle.set_light_state(new_state)
 
     def _handle_key_up(self, event, world):
         key = event.key

@@ -50,16 +50,9 @@ class Minimap:
         self.min_x, max_x = min(xs), max(xs)
         self.min_y, max_y = min(ys), max(ys)
 
-        # choose a uniform scaling factor that fits both axes
+        # Uniform scaling factor that fits both axes inside the minimap.
         self.scale = min(self.minimap_width / (max_x - self.min_x),
                          self.minimap_height / (max_y - self.min_y))
-
-
-
-        def world_to_minimap(loc):
-            map_x = (loc.x - self.min_x) * self.scale
-            map_y = self.minimap_height - (loc.y - self.min_y) * self.scale
-            return int(map_x), int(map_y)
 
         bg = pygame.Surface((self.minimap_width, self.minimap_height))
         bg.fill((50, 50, 50))  # asphalt‑grey background
@@ -72,52 +65,65 @@ class Minimap:
                 end = self._world_to_minimap(nxt[0].transform.location)
                 pygame.draw.line(bg, road_colour, start, end, 1)
 
-
-        # 判断一个点是否位于地图边缘附近（外圈）
-        def is_outer(loc):
-            return (-25 <= loc.y <= -5 or
-                    237 <= loc.y <= 255 or
-                    -400 <= loc.x <= -330 or
-                    650 <= loc.x
-                    )
-
-
-        for wp in waypoints:
-            start = world_to_minimap(wp.transform.location)
-            next_wps = wp.next(2.0)
-            if next_wps:
-                end = world_to_minimap(next_wps[0].transform.location)
-                if is_outer(wp.transform.location) or is_outer(next_wps[0].transform.location):
-                    line_color = (255, 255, 0)  # route color: yellow
-                else:
-                    line_color = road_colour
-                pygame.draw.line(bg, line_color, start, end, 1)
-
         self.cached_background = bg
 
-    def set_destination(self, dest_loc: 'carla.Location'):
-        """
-        以当前车辆位置为起点，dest_loc 为终点，计算最短路径并转换为像素坐标。
-        该方法调用一次即可；若目的地变化，再次调用会覆盖旧路径。
-        """
-        origin = self.world.player.get_location()
-        carla_map = self.world.world.get_map()
-
-        if self._planner is None:  # 首次创建
-            resolution = 2.0  # 取样间隔 (m)
+    def _ensure_planner(self):
+        if self._planner is None:
+            resolution = 2.0  # sampling step (m)
+            carla_map = self.world.world.get_map()
             dao = GlobalRoutePlannerDAO(carla_map, resolution)
-            self._planner = GlobalRoutePlanner(dao,  # ★ 同时传递 resolution
-                                               resolution)
-            # 仅旧版 (<0.9.15) 需要 setup()
+            self._planner = GlobalRoutePlanner(dao, resolution)
             if hasattr(self._planner, "setup"):
                 self._planner.setup()
 
-        route = self._planner.trace_route(origin, dest_loc)  # [(Waypoint, RoadOption), …]
+    def _trace_segment(self, a_loc, b_loc):
+        """Trace a single segment from a_loc to b_loc, return list of pixel coords."""
+        carla_map = self.world.world.get_map()
+        a_wp = carla_map.get_waypoint(a_loc)
+        b_wp = carla_map.get_waypoint(b_loc)
+        if a_wp is None or b_wp is None:
+            return None
+        self._ensure_planner()
+        assert self._planner is not None
+        route = self._planner.trace_route(a_wp.transform.location, b_wp.transform.location)
+        return [self._world_to_minimap(wp.transform.location) for wp, _ in route]
 
-        # 仅保存像素坐标，方便后续绘制
-        self._route_pixels = [
-            self._world_to_minimap(wp.transform.location) for wp, _ in route
-        ]
+    def set_destination(self, dest_loc):
+        """Plan a single-segment route ego → dest_loc and store as pixel polyline."""
+        origin = self.world.player.get_location()
+        seg = self._trace_segment(origin, dest_loc)
+        if seg is None:
+            self._route_pixels = []
+            print("WARNING: minimap route disabled: origin or destination "
+                  "is not on a driving lane.")
+            return False
+        self._route_pixels = seg
+        return True
+
+    def set_route(self, dest_loc, waypoints):
+        """Plan a multi-segment route ego → wp1 → wp2 → ... → dest_loc.
+
+        ``waypoints`` is an iterable of ``carla.Location`` (intermediate stops).
+        Failed segments are skipped (with a warning); planning continues with
+        the remaining segments so a partial route can still be shown.
+        """
+        origin = self.world.player.get_location()
+        points = [origin] + list(waypoints) + [dest_loc]
+
+        all_pixels = []
+        for i in range(len(points) - 1):
+            seg = self._trace_segment(points[i], points[i + 1])
+            if seg is None:
+                print(f"WARNING: minimap route segment {i} disabled "
+                      f"(origin or endpoint not on a driving lane).")
+                continue
+            all_pixels.extend(seg)
+
+        if not all_pixels:
+            self._route_pixels = []
+            return False
+        self._route_pixels = all_pixels
+        return True
 
     def _world_to_minimap(self, loc):
         """Convert CARLA world coordinates to minimap pixel coordinates."""

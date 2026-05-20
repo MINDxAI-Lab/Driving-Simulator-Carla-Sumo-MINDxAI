@@ -110,6 +110,14 @@ class HUD:
         self.distance_to_right_edge = 0.0
         self.road_id = 0
 
+        # Numerical-differentiation cache for lead vehicle velocity.
+        # SUMO-driven traffic in CARLA is moved by set_transform(), which does NOT
+        # update the physics-tracked velocity, so vehicle.get_velocity() returns
+        # zero for those actors. We estimate lead speed from position deltas instead.
+        self._lead_prev_actor_id = None
+        self._lead_prev_location = None
+        self._lead_prev_sim_time = None
+
         # Fonts
         font_ui = pygame.font.Font(pygame.font.get_default_font(), 20)
         font_big = pygame.font.Font(pygame.font.get_default_font(), 40)
@@ -127,11 +135,22 @@ class HUD:
         # Speed‑meter assets
         self.dial_img, self.needle_img, self.s_w, self.s_h = self._load_speed_assets(width)
 
+        # Turn-signal arrow assets (dim "always-on" baseline + bright "blink" image).
+        (self.arrow_left_on, self.arrow_left_off,
+         self.arrow_right_on, self.arrow_right_off,
+         self.arrow_w, self.arrow_h) = self._load_turn_signal_assets(width)
+
         # Runtime state
         self.server_fps = 0.0
         self.frame = 0
         self.sim_time = 0.0
         self.speed_mph = 0.0
+
+        # Turn-signal active flags — updated each tick from the vehicle's
+        # actual light state, so the dashboard mirrors whatever DualControl
+        # (or anything else) has set on the vehicle.
+        self.left_signal_on = False
+        self.right_signal_on = False
 
     # ------------------------------------------------------------------
     # Public API
@@ -146,6 +165,17 @@ class HUD:
         self._notifications.tick(clock)
         self._center_notifications.tick(clock)
         now = datetime.datetime.now()
+
+        # Mirror the vehicle's current turn-signal state on the HUD.
+        try:
+            light_state = int(world.player.get_light_state())
+            self.left_signal_on = bool(
+                light_state & int(carla.VehicleLightState.LeftBlinker))
+            self.right_signal_on = bool(
+                light_state & int(carla.VehicleLightState.RightBlinker))
+        except Exception:
+            self.left_signal_on = False
+            self.right_signal_on = False
 
         vel = world.player.get_velocity()
         self.speed_mph = 2.237 * math.sqrt(vel.x ** 2 + vel.y ** 2 + vel.z ** 2)
@@ -237,50 +267,81 @@ class HUD:
             self.lane_invasion_flag = 0           # ★复位
             self.collision_flag = 0
 
+    # Front-vehicle detection thresholds.
+    _FRONT_MAX_RANGE_M = 100.0   # ignore vehicles farther than this
+    _FRONT_LANE_HALF_M = 1.75    # half a typical lane (~3.5 m wide)
+
     def _calculate_headway(self, world, ego_velocity_ms):
-        """Calculate headway distance and time to front vehicle"""
+        """Compute lead-vehicle info for the current tick.
+
+        Outputs:
+          - headway_distance : bumper-to-bumper longitudinal gap (m). inf if no lead.
+          - headway_time     : Time Headway (THW) = headway_distance / ego_speed (s).
+                               inf if ego is essentially stopped, or no lead.
+          - lead_velocity    : lead-vehicle speed (m/s), estimated by numerical
+                               differentiation of CARLA position over sim_time.
+          - front_vehicle_id : "<actor_id>:<type_id>" of the lead, or 'None'/'Error'.
+        """
         try:
             ego_transform = world.player.get_transform()
             ego_location = ego_transform.location
             ego_forward = ego_transform.get_forward_vector()
+            ego_right = ego_transform.get_right_vector()
+            ego_half_len = world.player.bounding_box.extent.x
 
-            # Get all vehicles
             vehicle_list = world.world.get_actors().filter('vehicle.*')
 
-            min_distance = float('inf')
+            min_forward = float('inf')
             front_vehicle = None
 
             for vehicle in vehicle_list:
                 if vehicle.id == world.player.id:
                     continue
 
-                # Vector from ego to other vehicle
-                target_location = vehicle.get_location()
-                vec_to_vehicle = target_location - ego_location
-                distance = vec_to_vehicle.length()
+                vec_to_vehicle = vehicle.get_location() - ego_location
 
-                # Check if vehicle is in front (dot product > 0)
                 forward_component = vec_to_vehicle.dot(ego_forward)
+                if forward_component <= 0 or forward_component > self._FRONT_MAX_RANGE_M:
+                    continue
 
-                if forward_component > 0 and distance < min_distance:
-                    # Additional check: is it in the same lane or close enough?
-                    lateral_component = abs(vec_to_vehicle.dot(ego_transform.get_right_vector()))
-                    if lateral_component < 3.5:  # within reasonable lane width
-                        min_distance = distance
-                        front_vehicle = vehicle
+                lateral_component = abs(vec_to_vehicle.dot(ego_right))
+                if lateral_component > self._FRONT_LANE_HALF_M:
+                    continue
 
-            if front_vehicle:
-                self.front_vehicle_id = front_vehicle.type_id
-                self.headway_distance = min_distance
+                if forward_component < min_forward:
+                    min_forward = forward_component
+                    front_vehicle = vehicle
 
-                # Calculate lead vehicle velocity
-                lead_vel = front_vehicle.get_velocity()
-                self.lead_velocity = math.sqrt(lead_vel.x ** 2 + lead_vel.y ** 2 + lead_vel.z ** 2)
+            if front_vehicle is not None:
+                lead_half_len = front_vehicle.bounding_box.extent.x
+                # Bumper-to-bumper longitudinal gap (clamp to 0 in case of overlap).
+                self.headway_distance = max(min_forward - ego_half_len - lead_half_len, 0.0)
+                self.front_vehicle_id = f"{front_vehicle.id}:{front_vehicle.type_id}"
 
-                # Calculate headway time
-                relative_velocity = ego_velocity_ms - self.lead_velocity
-                if relative_velocity > 0.1:  # approaching
-                    self.headway_time = self.headway_distance / relative_velocity
+                # Lead velocity via numerical differentiation.
+                current_loc = front_vehicle.get_location()
+                current_t = self.sim_time
+                if (self._lead_prev_actor_id == front_vehicle.id
+                        and self._lead_prev_location is not None
+                        and self._lead_prev_sim_time is not None):
+                    dt = current_t - self._lead_prev_sim_time
+                    if dt > 1e-3:
+                        dx = current_loc.x - self._lead_prev_location.x
+                        dy = current_loc.y - self._lead_prev_location.y
+                        dz = current_loc.z - self._lead_prev_location.z
+                        self.lead_velocity = math.sqrt(dx * dx + dy * dy + dz * dz) / dt
+                    # else: dt too small, keep previous lead_velocity value
+                else:
+                    # First sighting of this lead actor — can't differentiate yet.
+                    self.lead_velocity = 0.0
+
+                self._lead_prev_actor_id = front_vehicle.id
+                self._lead_prev_location = current_loc
+                self._lead_prev_sim_time = current_t
+
+                # Time Headway = distance / ego_speed (independent of lead speed).
+                if ego_velocity_ms > 0.1:
+                    self.headway_time = self.headway_distance / ego_velocity_ms
                 else:
                     self.headway_time = float('inf')
             else:
@@ -288,12 +349,17 @@ class HUD:
                 self.headway_distance = float('inf')
                 self.headway_time = float('inf')
                 self.lead_velocity = 0.0
-        except Exception as e:
-            # Fallback values if calculation fails
+                self._lead_prev_actor_id = None
+                self._lead_prev_location = None
+                self._lead_prev_sim_time = None
+        except Exception:
             self.front_vehicle_id = 'Error'
             self.headway_distance = 0.0
             self.headway_time = 0.0
             self.lead_velocity = 0.0
+            self._lead_prev_actor_id = None
+            self._lead_prev_location = None
+            self._lead_prev_sim_time = None
 
     # Notification helpers
     def notification(self, text, seconds: float = 2.0):
@@ -309,6 +375,7 @@ class HUD:
         pos = (display.get_width() // 2 - int(self.s_w * 1.5) - 35,
                display.get_height() - self.s_h)
         self._draw_speedometer(display, pos)
+        self._draw_turn_signals(display, pos)
         self._notifications.render(display)
         self._center_notifications.render(display)
         self.help.render(display)
@@ -327,6 +394,38 @@ class HUD:
         needle = pygame.transform.scale(needle, size)
         return dial, needle, size[0], size[1]
 
+    def _load_turn_signal_assets(self, width: int):
+        """Load left/right arrow PNGs at a size that scales with the window.
+
+        Returns six items:
+          (left_on, left_off, right_on, right_off, w, h)
+        If the PNGs are missing, returns (None, None, None, None, 0, 0) and
+        :meth:`_draw_turn_signals` becomes a no-op.
+        """
+        # Sized smaller than the speedometer dial (about 45% of dial size).
+        if width <= 1280:   size = (64, 64)
+        elif width <= 1920: size = (74, 74)
+        elif width <= 2560: size = (82, 82)
+        else:               size = (82, 82)
+
+        try:
+            left = pygame.image.load("left_arrow.png").convert_alpha()
+            right = pygame.image.load("right_arrow.png").convert_alpha()
+        except (pygame.error, FileNotFoundError):
+            return None, None, None, None, 0, 0
+
+        left = pygame.transform.smoothscale(left, size)
+        right = pygame.transform.smoothscale(right, size)
+
+        # Dim ("baseline / signal off") variants — same image, low alpha so
+        # they read as a darkened indicator that's always present on the dash.
+        left_off = left.copy()
+        left_off.set_alpha(55)
+        right_off = right.copy()
+        right_off.set_alpha(55)
+
+        return left, left_off, right, right_off, size[0], size[1]
+
     def _draw_speedometer(self, display: pygame.Surface, pos: Tuple[int, int]):
         angle = -(self.speed_mph * 2.5) + 36
         pivot = (pos[0] + self.dial_img.get_width() / 2, pos[1] + self.dial_img.get_height() / 2)
@@ -334,4 +433,36 @@ class HUD:
         rect = rotated.get_rect(center=pivot)
         display.blit(self.dial_img, pos)
         display.blit(rotated, rect.topleft)
+
+    # ~1.25 Hz blink (400 ms half-period) feels close to a real car indicator.
+    _SIGNAL_BLINK_HALF_MS = 400
+
+    def _draw_turn_signals(self, display: pygame.Surface,
+                           speedometer_pos: Tuple[int, int]) -> None:
+        """Dashboard-style turn-signal indicators flanking the speedometer.
+
+        Always draws both arrows: dim when off, bright + blinking when on.
+        """
+        if self.arrow_left_on is None:
+            return
+
+        blink_on = (pygame.time.get_ticks() // self._SIGNAL_BLINK_HALF_MS) % 2 == 0
+
+        # Vertically centre with the dial; sit a small gap to either side.
+        gap = 24
+        sig_y = speedometer_pos[1] + (self.s_h - self.arrow_h) // 2
+        left_x = speedometer_pos[0] - self.arrow_w - gap
+        right_x = speedometer_pos[0] + self.dial_img.get_width() + gap
+
+        # Left arrow
+        if self.left_signal_on and blink_on:
+            display.blit(self.arrow_left_on, (left_x, sig_y))
+        else:
+            display.blit(self.arrow_left_off, (left_x, sig_y))
+
+        # Right arrow
+        if self.right_signal_on and blink_on:
+            display.blit(self.arrow_right_on, (right_x, sig_y))
+        else:
+            display.blit(self.arrow_right_off, (right_x, sig_y))
 
