@@ -28,7 +28,9 @@ class CarlaSimulation(object):
     """
     def __init__(self, host, port, step_length):
         self.client = carla.Client(host, port)
-        self.client.set_timeout(2.0)
+        # 10 s instead of 2 s: dragging/moving the CARLA window stalls the
+        # UE4 loop briefly, and a 2 s budget made that kill the co-simulation
+        self.client.set_timeout(10.0)
 
         self.world = self.client.get_world()
         self.blueprint_library = self.world.get_blueprint_library()

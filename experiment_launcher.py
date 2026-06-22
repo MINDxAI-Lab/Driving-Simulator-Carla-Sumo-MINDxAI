@@ -5,6 +5,7 @@ from __future__ import annotations
 
 import os
 import queue
+import re
 import shutil
 import signal
 import subprocess
@@ -21,6 +22,7 @@ PROJECT_DIR = Path(__file__).resolve().parent
 CARLA_ROOT = PROJECT_DIR.parent
 CARLA_UTIL_DIR = CARLA_ROOT / "PythonAPI" / "util"
 CARLA_MAPS_DIR = CARLA_ROOT / "CarlaUE4" / "Content" / "Carla" / "Maps"
+CARLA_CONTENT_DIR = CARLA_ROOT / "CarlaUE4" / "Content"
 SUMO_DIR = PROJECT_DIR / "Co-Simulation" / "Sumo"
 SUMO_NET_DIR = SUMO_DIR / "util" / "net"
 DEFAULT_MAP = "Town06"
@@ -104,6 +106,67 @@ HELP_TEXTS = {
         "Output Prefix",
         "Optional run/file prefix for generated SUMO logs. If empty, the SUMO config name is used.\n\n"
         "Example: participant01_trial03 creates a folder like participant01_trial03_20260508_160501."
+    ),
+    "weave_interval": (
+        "Weave Interval",
+        "Forced lateral-aggression events: every aggressive AV (sessions 3/4) anywhere on the "
+        "corridor is commanded to attempt a lane change on average every N seconds, on top of "
+        "the emergent lane changes from the SUMO parameters. This makes the session's "
+        "lane-change frequency a directly controlled, speed-independent parameter that is "
+        "identical for sessions 3 and 4.\n\n"
+        "Smaller = more weaving. At 90 s each aggressive AV performs ~0.67 forced changes per "
+        "minute (~every 4 s one manoeuvre within a 300 m bubble at experiment density). "
+        "0 disables forcing.\n\n"
+        "Only affects vTypes Aggressive_car_type2/3, so sessions 1/2 are untouched."
+    ),
+    "sync_radius": (
+        "Actor Radius",
+        "Performance: SUMO always simulates the full traffic demand, but CARLA only renders "
+        "(materializes) vehicles within this distance of the hero/ego vehicle. Vehicles leaving "
+        "the bubble are removed from CARLA and re-appear when they come back in range.\n\n"
+        "Smaller radius = fewer CARLA actors = higher FPS. 300 m keeps everything a participant "
+        "can meaningfully see. 0 disables the limit (renders all vehicles, old behaviour).\n\n"
+        "Until a hero/ego vehicle exists, no traffic is materialized in CARLA at all - start "
+        "co-simulation first, then spawn the ego."
+    ),
+    "global_aggression": (
+        "Global Aggression (debug)",
+        "Normally lateral aggression is a BUBBLE property: in sessions 3/4 the aggressive AVs "
+        "drive normally everywhere and only turn aggressive within the ego's vicinity, so the "
+        "rest of the corridor flows like a normal highway. Enable this to make EVERY session "
+        "3/4 AV aggressive across the whole corridor (promoted everywhere, never demoted), with "
+        "NO ego required.\n\n"
+        "Use it for debugging: start the co-simulation and watch the surrounding vehicles' "
+        "lane-change behaviour in SUMO-GUI (or set Actor radius to 0 to render them all in "
+        "CARLA) without having to drive an ego. The ego-directed cut-ins and the commitment "
+        "latch stay off until an ego exists, so this shows the emergent + forced-weave "
+        "behaviour.\n\n"
+        "Turn it OFF for real experiment runs - the bubble is what keeps the corridor smooth."
+    ),
+    "auto_restart": (
+        "Auto-restart on Crash",
+        "The CARLA 0.9.15 python client can corrupt its own heap under heavy actor churn and the "
+        "co-simulation dies with a native access violation (an upstream bug). During a real "
+        "experiment that must not strand the participant on a dead road, so the launcher "
+        "automatically relaunches after such a CRASH (max 3 times / 10 min).\n\n"
+        "It is OFF by default, so the co-simulation stays closed once it ends (clean stop, error, "
+        "closing a window, or a crash) -- nothing reopens. CHECK this box for a real experiment "
+        "run if you want the launcher to auto-recover from a mid-experiment native crash; even "
+        "then it triggers ONLY on a genuine native crash, not a manual stop."
+    ),
+    "session": (
+        "Traffic Session",
+        "Selects the experiment session route file (<map>_id1..4.rou.xml) for the current map.\n\n"
+        "Before launching, the launcher rewrites <route-files> inside <map>.sumocfg to point at the "
+        "selected session. \"(keep cfg)\" launches whatever the .sumocfg currently references.\n\n"
+        "id1 non-aggressive AV · id2 longitudinal aggression · id3 lateral aggression · id4 both."
+    ),
+    "lanechange": (
+        "Lane-Change Output",
+        "Records every lane change: time, vehicle, from/to lane, reason, longitudinal and lateral gaps, "
+        "plus manoeuvre start/end times.\n\n"
+        "Primary output for verifying that lateral aggression is actually happening "
+        "(lane-change frequency, accepted-gap and TTC analysis)."
     ),
     "fcd": (
         "FCD Output",
@@ -288,6 +351,13 @@ class ExperimentLauncher(Tk):
 
         self.map_var = StringVar(value=DEFAULT_MAP)
         self.sumo_gui_var = BooleanVar(value=True)
+        self.traffic_session_var = StringVar(value="(keep cfg)")
+        self.sync_radius_var = StringVar(value="300")
+        self.weave_interval_var = StringVar(value="35")
+        self.global_aggression_var = BooleanVar(value=False)
+        self.auto_restart_var = BooleanVar(value=False)
+        self._user_stopped = False
+        self._auto_restart_times: list[float] = []
         self.python_mode_var = StringVar(value="conda run")
         self.conda_env_var = StringVar(value="simulator_3.9")
         self.step_length_var = StringVar(value="0.03")
@@ -299,10 +369,13 @@ class ExperimentLauncher(Tk):
         self.sumo_output_dir_var = StringVar(value=str(PROJECT_DIR / "log"))
         self.sumo_output_prefix_var = StringVar(value="")
         self.sumo_fcd_output_var = BooleanVar(value=True)
+        self.sumo_lanechange_output_var = BooleanVar(value=True)
         self.sumo_tripinfo_output_var = BooleanVar(value=True)
         self.sumo_summary_output_var = BooleanVar(value=True)
-        self.sumo_vehroute_output_var = BooleanVar(value=True)
-        self.sumo_emission_output_var = BooleanVar(value=True)
+        # vehroute/emission default OFF: they write hundreds of MB per run
+        # and the disk I/O drags the co-simulation below real time
+        self.sumo_vehroute_output_var = BooleanVar(value=False)
+        self.sumo_emission_output_var = BooleanVar(value=False)
         self.sumo_log_output_var = BooleanVar(value=True)
         self.sumo_no_step_log_var = BooleanVar(value=True)
 
@@ -654,16 +727,21 @@ class ExperimentLauncher(Tk):
         setup_body.columnconfigure(7, weight=1)
 
         ttk.Label(setup_body, text="Map", style="Surface.TLabel").grid(row=0, column=0, sticky="w")
+        map_box = ttk.Frame(setup_body, style="Card.TFrame")
+        map_box.grid(row=0, column=1, sticky="w", padx=(10, 22))
         self.map_combo = ttk.Combobox(
-            setup_body,
+            map_box,
             textvariable=self.map_var,
             values=self._discover_maps(),
             state="readonly",
-            width=28,
+            width=24,
         )
-        self.map_combo.grid(row=0, column=1, sticky="w", padx=(10, 22))
+        self.map_combo.pack(side=LEFT)
         self.map_combo.bind("<<ComboboxSelected>>",
                             lambda _event: self._on_map_changed())
+        # rescan for newly-cooked maps without restarting the launcher
+        ttk.Button(map_box, text="↻", width=3, style="Ghost.TButton",
+                   command=self._refresh_maps).pack(side=LEFT, padx=(4, 0))
 
         ttk.Checkbutton(
             setup_body,
@@ -687,6 +765,19 @@ class ExperimentLauncher(Tk):
         ttk.Entry(setup_body, textvariable=self.conda_env_var, width=18).grid(
             row=0, column=6, sticky="w", padx=(10, 10))
         self._help_button(setup_body, "runtime").grid(row=0, column=8, sticky="e")
+
+        ttk.Label(setup_body, text="Session", style="Surface.TLabel").grid(
+            row=1, column=0, sticky="w", pady=(10, 0))
+        self.session_combo = ttk.Combobox(
+            setup_body,
+            textvariable=self.traffic_session_var,
+            values=("(keep cfg)", "1 · non-aggressive", "2 · longitudinal",
+                    "3 · lateral", "4 · both"),
+            state="readonly",
+            width=28,
+        )
+        self.session_combo.grid(row=1, column=1, sticky="w", padx=(10, 22), pady=(10, 0))
+        self._help_button(setup_body, "session").grid(row=1, column=2, sticky="w", pady=(10, 0))
 
         # Actions row
         action_frame = ttk.Frame(run_tab)
@@ -781,6 +872,36 @@ class ExperimentLauncher(Tk):
         ).grid(row=1, column=4, sticky="w", pady=(6, 0))
         self._help_button(cosim_options, "debug").grid(row=1, column=5, sticky="w", pady=(6, 0))
 
+        ttk.Label(cosim_options, text="Actor radius (m)", style="Surface.TLabel").grid(
+            row=2, column=0, sticky="w", pady=(10, 0))
+        ttk.Entry(cosim_options, textvariable=self.sync_radius_var, width=12).grid(
+            row=2, column=1, sticky="w", padx=(10, 6), pady=(10, 0))
+        self._help_button(cosim_options, "sync_radius").grid(
+            row=2, column=2, sticky="w", pady=(10, 0))
+
+        ttk.Label(cosim_options, text="Weave interval (s)", style="Surface.TLabel").grid(
+            row=2, column=3, sticky="w", pady=(10, 0))
+        ttk.Entry(cosim_options, textvariable=self.weave_interval_var, width=8).grid(
+            row=2, column=4, sticky="w", padx=(10, 6), pady=(10, 0))
+        self._help_button(cosim_options, "weave_interval").grid(
+            row=2, column=5, sticky="w", pady=(10, 0))
+
+        ttk.Checkbutton(
+            cosim_options,
+            text="Global aggression (debug, no ego)",
+            variable=self.global_aggression_var,
+        ).grid(row=3, column=0, columnspan=3, sticky="w", pady=(10, 0))
+        self._help_button(cosim_options, "global_aggression").grid(
+            row=3, column=3, sticky="w", pady=(10, 0))
+
+        ttk.Checkbutton(
+            cosim_options,
+            text="Auto-restart on crash",
+            variable=self.auto_restart_var,
+        ).grid(row=4, column=0, columnspan=3, sticky="w", pady=(10, 0))
+        self._help_button(cosim_options, "auto_restart").grid(
+            row=4, column=3, sticky="w", pady=(10, 0))
+
         output_options.columnconfigure(1, weight=1)
         ttk.Label(output_options, text="Directory", style="Surface.TLabel").grid(
             row=0, column=0, sticky="w", pady=(0, 10))
@@ -801,6 +922,7 @@ class ExperimentLauncher(Tk):
         self._output_checkbox(output_options, "FCD", self.sumo_fcd_output_var, "fcd", 2, 0)
         self._output_checkbox(output_options, "Tripinfo", self.sumo_tripinfo_output_var, "tripinfo", 2, 2)
         self._output_checkbox(output_options, "Summary", self.sumo_summary_output_var, "summary", 2, 4)
+        self._output_checkbox(output_options, "Lane changes", self.sumo_lanechange_output_var, "lanechange", 2, 6)
         self._output_checkbox(output_options, "Vehroute", self.sumo_vehroute_output_var, "vehroute", 3, 0)
         self._output_checkbox(output_options, "Emission", self.sumo_emission_output_var, "emission", 3, 2)
         self._output_checkbox(output_options, "Message log", self.sumo_log_output_var, "sumo_log", 3, 4)
@@ -955,6 +1077,10 @@ class ExperimentLauncher(Tk):
             self.sumo_output_dir_var,
             self.sumo_output_prefix_var,
             self.sumo_fcd_output_var,
+            self.sumo_lanechange_output_var,
+            self.sync_radius_var,
+            self.weave_interval_var,
+            self.global_aggression_var,
             self.sumo_tripinfo_output_var,
             self.sumo_summary_output_var,
             self.sumo_vehroute_output_var,
@@ -1001,6 +1127,20 @@ class ExperimentLauncher(Tk):
         bits.append(f"{n_wp} waypoint{'s' if n_wp != 1 else ''}")
         self._set_status(f"Route saved ({', '.join(bits)})", "ok")
 
+    def _refresh_maps(self) -> None:
+        """Re-scan CARLA Content + SUMO net folders and refresh the Map
+        dropdown in place -- so a map cooked after the launcher started (e.g.
+        Highway_v1) shows up without a restart."""
+        current = self.map_var.get()
+        self.map_catalog = self._discover_map_catalog()
+        maps = self._discover_maps()
+        self.map_combo["values"] = maps
+        if current in maps:
+            self.map_var.set(current)        # keep the user's selection
+        self._set_status("Map list refreshed - %d maps found." % len(maps),
+                         "ok")
+        self._refresh_command_preview()
+
     def _discover_maps(self) -> tuple[str, ...]:
         if hasattr(self, "map_catalog"):
             return tuple(sorted(self.map_catalog.keys(), key=str.lower))
@@ -1039,6 +1179,29 @@ class ExperimentLauncher(Tk):
                 display_name = map_name
                 sumo_name = map_name if carla_arg == map_name and (SUMO_NET_DIR / map_name).exists() else None
                 add_entry(display_name, carla_arg, sumo_name)
+
+        # Custom (RoadRunner-imported) maps live under Content/<pkg>/Maps/<map>/<map>.umap
+        # (pkg != Carla). They must be loaded via their FULL /Game path, not a bare
+        # town name, so carla_arg keeps the leading "/Game/..." here.
+        if CARLA_CONTENT_DIR.exists():
+            for pkg_dir in sorted(CARLA_CONTENT_DIR.iterdir()):
+                if not pkg_dir.is_dir() or pkg_dir.name == "Carla":
+                    continue
+                maps_dir = pkg_dir / "Maps"
+                if not maps_dir.is_dir():
+                    continue
+                for map_file in maps_dir.rglob("*.umap"):
+                    sub = set(map_file.relative_to(maps_dir).parts[:-1])
+                    if sub & {"Sublevels", "Nav", "TM", "OpenDrive"}:
+                        continue
+                    map_name = map_file.stem
+                    if "_Tile_" in map_name or map_name.endswith("_Opt") or map_name.endswith("_BuiltData"):
+                        continue
+                    rel = map_file.relative_to(CARLA_CONTENT_DIR).with_suffix("").as_posix()
+                    # co-simulation works for custom maps too, as long as a
+                    # SUMO net folder exists (same rule as official towns)
+                    sumo_name = map_name if (SUMO_NET_DIR / map_name).exists() else None
+                    add_entry(map_name, "/Game/" + rel, sumo_name)
 
         if SUMO_NET_DIR.exists():
             for child in SUMO_NET_DIR.iterdir():
@@ -1143,6 +1306,10 @@ class ExperimentLauncher(Tk):
             args.append("--sumo-gui")
         args.extend(["--step-length", self.step_length_var.get().strip()])
         args.extend(["--tls-manager", self.tls_manager_var.get()])
+        args.extend(["--sync-radius", self.sync_radius_var.get().strip() or "300"])
+        args.extend(["--weave-interval", self.weave_interval_var.get().strip() or "45"])
+        if self.global_aggression_var.get():
+            args.append("--global-aggression")
 
         if self.sync_vehicle_all_var.get():
             args.append("--sync-vehicle-all")
@@ -1172,6 +1339,8 @@ class ExperimentLauncher(Tk):
         flags = []
         if self.sumo_fcd_output_var.get():
             flags.append("--sumo-fcd-output")
+        if self.sumo_lanechange_output_var.get():
+            flags.append("--sumo-lanechange-output")
         if self.sumo_tripinfo_output_var.get():
             flags.append("--sumo-tripinfo-output")
         if self.sumo_summary_output_var.get():
@@ -1201,6 +1370,22 @@ class ExperimentLauncher(Tk):
                 return False
             if step_length <= 0:
                 messagebox.showerror("Invalid step length", "Step length must be greater than 0.")
+                return False
+            try:
+                sync_radius = float(self.sync_radius_var.get().strip() or "300")
+            except ValueError:
+                messagebox.showerror("Invalid actor radius", "Actor radius must be a number, for example 300.")
+                return False
+            if sync_radius < 0:
+                messagebox.showerror("Invalid actor radius", "Actor radius must be 0 or greater.")
+                return False
+            try:
+                weave_interval = float(self.weave_interval_var.get().strip() or "90")
+            except ValueError:
+                messagebox.showerror("Invalid weave interval", "Weave interval must be a number, for example 90.")
+                return False
+            if weave_interval < 0:
+                messagebox.showerror("Invalid weave interval", "Weave interval must be 0 or greater.")
                 return False
 
             map_name = self._selected_sumo_map_name()
@@ -1310,12 +1495,64 @@ class ExperimentLauncher(Tk):
             return
         self.switch_map(on_success=self.start_cosim)
 
+    def _apply_traffic_session(self) -> bool:
+        """Point the selected map's .sumocfg at the chosen session route file.
+
+        Returns False (aborting the launch) only when a concrete session was
+        selected but cannot be applied.
+        """
+        selection = self.traffic_session_var.get().strip()
+        if not selection or selection.startswith("("):
+            return True
+        session = selection[0]
+        map_name = self._selected_sumo_map_name()
+        if map_name is None:
+            return True
+        sumo_cfg = SUMO_NET_DIR / map_name / f"{map_name}.sumocfg"
+        rou_name = f"{map_name}_id{session}.rou.xml"
+        if not (SUMO_NET_DIR / map_name / rou_name).exists():
+            messagebox.showerror(
+                "Missing session file",
+                f"Session {session} needs {rou_name} next to {sumo_cfg.name}, but it does not exist.",
+            )
+            return False
+        try:
+            text = sumo_cfg.read_text(encoding="utf-8")
+            new_text, count = re.subn(
+                r'(<route-files\s+value=")[^"]*(")',
+                lambda m: m.group(1) + rou_name + m.group(2),
+                text,
+                count=1,
+            )
+            if count == 0:
+                messagebox.showerror(
+                    "Cannot set session",
+                    f"No <route-files> entry found in {sumo_cfg}.",
+                )
+                return False
+            if new_text != text:
+                sumo_cfg.write_text(new_text, encoding="utf-8")
+        except OSError as exc:
+            messagebox.showerror("Cannot set session", f"{sumo_cfg}\n\n{exc}")
+            return False
+        return True
+
     def start_cosim(self) -> None:
         if not self._validate_paths(for_cosim=True):
             return
         if self._cosim_running():
             messagebox.showinfo("Already running", "Co-simulation is already running.")
             return
+        if not self._apply_traffic_session():
+            return
+        self._user_stopped = False
+
+        # don't let leftovers of the previous run sabotage this one
+        rescue = getattr(self, "_rescue_thread", None)
+        if rescue is not None and rescue.is_alive():
+            self._set_status("Waiting for world cleanup from the previous run...", "busy")
+            rescue.join(timeout=30)
+        self._kill_stray_sync_clients()
 
         command, cwd = self._cosim_command()
         self._set_status(f"Starting co-simulation for {self.map_var.get()}...", "running")
@@ -1327,12 +1564,108 @@ class ExperimentLauncher(Tk):
         self.cosim_runner.start(on_finish=finished)
         self._set_busy(False)
 
+    @staticmethod
+    def _is_native_crash(returncode: Optional[int]) -> bool:
+        """True only for a genuine native crash of the CARLA client -- a
+        Windows NTSTATUS 'error' code (0xC0000000-0xC0FFFFFF: access violation
+        0xC0000005, heap corruption 0xC0000374, ...), which is the upstream
+        bug auto-restart exists for. A clean exit (0), a normal Python error
+        (1), a Ctrl-C / console-close (0xC000013A), or a launcher Stop must
+        NOT count -- otherwise ending the co-simulation makes its SUMO-GUI
+        window reopen again and again."""
+        if returncode is None:
+            return False
+        code = returncode & 0xFFFFFFFF
+        return 0xC0000000 <= code <= 0xC0FFFFFF and code != 0xC000013A
+
     def _on_cosim_finished(self, returncode: Optional[int]) -> None:
         state = "ok" if returncode == 0 else "error"
         self._set_status(f"Co-simulation stopped with exit code {returncode}.", state)
+        self._restore_carla_world()
         self._set_busy(False)
 
+        # The CARLA 0.9.15 python client occasionally corrupts its own heap
+        # under heavy actor churn and the sync process dies with an access
+        # violation (upstream bug). During an experiment that must not leave
+        # the participant on a dead road: restart automatically (max 3 times
+        # per 10 minutes), giving a ~8 s traffic blink instead of a lost trial.
+        if (self.auto_restart_var.get() and not self._user_stopped
+                and self._is_native_crash(returncode)):
+            now = time.time()
+            self._auto_restart_times = [t for t in self._auto_restart_times
+                                        if now - t < 600.0]
+            if len(self._auto_restart_times) < 3:
+                self._auto_restart_times.append(now)
+                self._set_status(
+                    f"Co-simulation crashed (code {returncode}) - restarting in 8 s ...",
+                    "busy")
+                self.output_queue.put(
+                    ("cosim", "[auto-restart] crash detected, relaunching co-simulation"))
+                self.after(8000, self._auto_restart_cosim)
+            else:
+                self._set_status(
+                    "Co-simulation crashed repeatedly - not restarting. Restart CARLA.",
+                    "error")
+
+    def _auto_restart_cosim(self) -> None:
+        if self._user_stopped or self._cosim_running():
+            return
+        self.start_cosim()
+
+    def _restore_carla_world(self) -> None:
+        """Whenever co-simulation ends (cleanly or not), put the CARLA world
+        back into asynchronous mode and drop leftover SUMO puppet vehicles.
+
+        A crashed/killed sync client otherwise leaves the world stuck in
+        synchronous mode, after which every connection (map switching
+        included) times out - it looks like port 2000 is blocked."""
+        script = SUMO_DIR / "util" / "rescue_carla_world.py"
+        if not script.exists():
+            return
+        command = self._script_command(script, [])
+
+        def run() -> None:
+            try:
+                completed = subprocess.run(
+                    command,
+                    cwd=str(SUMO_DIR),
+                    capture_output=True,
+                    text=True,
+                    timeout=60,
+                    shell=isinstance(command, str),
+                )
+                lines = (completed.stdout or "").strip().splitlines()
+                message = lines[-1] if lines else f"exit code {completed.returncode}"
+            except Exception as exc:  # noqa: BLE001 - report, never crash the UI
+                message = f"failed: {exc}"
+            self.output_queue.put(("cosim", f"[world-rescue] {message}"))
+
+        self._rescue_thread = threading.Thread(target=run, daemon=True)
+        self._rescue_thread.start()
+
+    def _kill_stray_sync_clients(self) -> None:
+        """Terminate orphaned run_synchronization.py processes.
+
+        A leftover sync client from an earlier run keeps ticking the world
+        and its eventual cleanup flips the world back to async mode, which
+        instantly kills a freshly started co-simulation."""
+        script = (
+            "Get-CimInstance Win32_Process -Filter \"Name='python.exe'\" | "
+            "Where-Object { $_.CommandLine -match 'run_synchronization' } | "
+            "ForEach-Object { Stop-Process -Id $_.ProcessId -Force }"
+        )
+        try:
+            subprocess.run(
+                ["powershell", "-NoProfile", "-Command", script],
+                capture_output=True,
+                timeout=15,
+                creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
+            )
+        except Exception:  # noqa: BLE001 - best effort only
+            pass
+
     def stop_cosim(self) -> None:
+        self._user_stopped = True
         if self.cosim_runner is not None:
             self.cosim_runner.stop()
         self._set_busy(False)

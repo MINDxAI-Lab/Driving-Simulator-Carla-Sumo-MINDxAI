@@ -325,7 +325,8 @@ class SumoSimulation(object):
                  vehroute_output=False,
                  emission_output=False,
                  log_output=False,
-                 no_step_log=False):
+                 no_step_log=False,
+                 lanechange_output=False):
         if sumo_gui is True:
             sumo_binary = sumolib.checkBinary('sumo-gui')
         else:
@@ -352,14 +353,15 @@ class SumoSimulation(object):
                 vehroute_output,
                 emission_output,
                 log_output,
-                no_step_log))
+                no_step_log,
+                lanechange_output))
 
             traci.start(sumo_args)
 
         else:
             logging.info('Connection to sumo server. Host: %s Port: %s', host, port)
             if any([fcd_output, tripinfo_output, summary_output, vehroute_output, emission_output,
-                    log_output, no_step_log]):
+                    log_output, no_step_log, lanechange_output]):
                 logging.warning('SUMO output options are ignored when connecting to an existing SUMO server.')
             traci.init(host=host, port=port)
 
@@ -391,7 +393,8 @@ class SumoSimulation(object):
                               vehroute_output,
                               emission_output,
                               log_output,
-                              no_step_log):
+                              no_step_log,
+                              lanechange_output=False):
         options = []
         if no_step_log:
             options.extend(['--no-step-log', 'true'])
@@ -403,6 +406,7 @@ class SumoSimulation(object):
             (vehroute_output, '--vehroute-output', 'vehroute', '.xml'),
             (emission_output, '--emission-output', 'emission', '.xml'),
             (log_output, '--log', 'sumo_log', '.txt'),
+            (lanechange_output, '--lanechange-output', 'lanechange', '.xml'),
         ]
         if not any(enabled for enabled, _, _, _ in requested_outputs):
             return options
@@ -423,6 +427,11 @@ class SumoSimulation(object):
             path = os.path.join(run_dir, filename)
             options.extend([option_name, path])
             logging.info('SUMO output enabled: %s -> %s', option_name, path)
+
+        if lanechange_output:
+            # record start/end of each manoeuvre too (lane-change duration)
+            options.extend(['--lanechange-output.started', 'true',
+                            '--lanechange-output.ended', 'true'])
 
         return options
 

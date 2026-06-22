@@ -371,9 +371,14 @@ class HUD:
     # ------------------------------------------------------------------
     # Rendering
     # ------------------------------------------------------------------
+    # screen-space nudge for the speedometer cluster after the Model 3
+    # switch; adjust by eye: +x right, +y down
+    SPEEDO_NUDGE = (0, 0)
+
     def render(self, display: pygame.Surface):
-        pos = (display.get_width() // 2 - int(self.s_w * 1.5) - 35,
-               display.get_height() - self.s_h)
+        pos = (display.get_width() // 2 - int(self.s_w * 1.5) - 35
+               + self.SPEEDO_NUDGE[0],
+               display.get_height() - self.s_h + self.SPEEDO_NUDGE[1])
         self._draw_speedometer(display, pos)
         self._draw_turn_signals(display, pos)
         self._notifications.render(display)

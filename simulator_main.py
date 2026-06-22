@@ -213,7 +213,7 @@ class World(object):
 
         if ego.has_attribute('color'):
             # set color
-            ego.set_attribute('color', '255,0,0')  # red
+            ego.set_attribute('color', '0,0,0')  # black
         preferred_spawn = None
         if self.player is not None:
             preferred_spawn = self.player.get_transform()
@@ -249,6 +249,11 @@ class World(object):
     def switch_vehicle_model(self):
         blueprint_library = self.world.get_blueprint_library()
         ego = blueprint_library.find('vehicle.tesla.model3')
+        # keep the hero identity and color on respawn (the co-simulation's
+        # aggression bubble anchors on role_name == 'hero')
+        ego.set_attribute('role_name', 'hero')
+        if ego.has_attribute('color'):
+            ego.set_attribute('color', '0,0,0')  # black
         # get present info
         spawn_point = self.player.get_transform()
         spawn_point.location.z += 2.0

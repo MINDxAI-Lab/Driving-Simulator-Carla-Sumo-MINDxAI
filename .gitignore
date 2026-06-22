@@ -28,3 +28,15 @@ read_xdf_gui_v5.py
 
 # External disturbance prototype — kept locally but not part of the shared repo.
 external_disturb.py
+
+# Co-Simulation runtime logs and stress-test artifacts.
+Co-Simulation/Sumo/*.log
+Co-Simulation/Sumo/*.err
+Co-Simulation/Sumo/stress_logs/
+
+# Local-only SUMO map work (Highway_v1 / Map_v1) — kept locally, not shared.
+Co-Simulation/Sumo/util/net/Highway_v1/
+Co-Simulation/Sumo/util/net/Map_v1/
+
+# Backups of per-user route configuration.
+route_config.*.json.bak

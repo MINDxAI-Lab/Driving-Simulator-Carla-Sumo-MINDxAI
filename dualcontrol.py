@@ -41,6 +41,7 @@ class DualControl:
     def __init__(self, world, start_in_autopilot: bool = False):
         self._autopilot_enabled = start_in_autopilot
         self._steer_cache = 0.0
+        self._tm_safe = None  # cached: is the map's road network TM-safe (connected)?
 
         # Bind vehicle or walker control struct
         if isinstance(world.player, carla.Vehicle):
@@ -49,7 +50,9 @@ class DualControl:
             self._control.hand_brake = True
             self._lights = carla.VehicleLightState.NONE
             world.player.set_light_state(self._lights)
-            world.player.set_autopilot(self._autopilot_enabled)
+            # Guarded: on a disconnected road network Traffic Manager crashes the
+            # server (px!=0), so verify connectivity before enabling autopilot.
+            self._autopilot_enabled = self._set_autopilot(world, self._autopilot_enabled)
         elif isinstance(world.player, carla.Walker):
             self._control = carla.WalkerControl()
             self._autopilot_enabled = False
@@ -75,6 +78,78 @@ class DualControl:
         self._throttle_idx = int(cfg.get(section, "throttle"))
         self._brake_idx = int(cfg.get(section, "brake"))
         self._handbrake_idx = int(cfg.get(section, "handbrake"))
+
+    # ------------------------------------------------------------------
+    # Autopilot safety guard
+    # ------------------------------------------------------------------
+    @staticmethod
+    def _road_network_connected(player) -> bool:
+        """Return True only if the map's road network is a single connected piece.
+
+        ``vehicle.set_autopilot(True)`` hands the car to the Traffic Manager,
+        which builds an in-memory graph of the WHOLE road network the moment the
+        first vehicle registers.  If the OpenDRIVE network is split into
+        disconnected components (common with hand-edited RoadRunner maps), that
+        build dereferences a null ``shared_ptr`` and the **server** aborts with
+        ``Assertion failed: px != 0`` -- something a Python ``try/except`` can
+        never catch.  We replicate CARLA's topology graph here and refuse
+        autopilot when it is disconnected, instead of crashing the simulator.
+        """
+        try:
+            topo = player.get_world().get_map().get_topology()
+        except Exception:  # noqa: BLE001
+            return False
+        if not topo:
+            return False
+        parent = {}
+
+        def find(x):
+            parent.setdefault(x, x)
+            root = x
+            while parent[root] != root:
+                root = parent[root]
+            while parent[x] != root:
+                parent[x], x = root, parent[x]
+            return root
+
+        nodes = set()
+        for a, b in topo:
+            na = (a.road_id, a.section_id, a.lane_id)
+            nb = (b.road_id, b.section_id, b.lane_id)
+            ra, rb = find(na), find(nb)
+            if ra != rb:
+                parent[ra] = rb
+            nodes.add(na)
+            nodes.add(nb)
+        if not nodes:
+            return False
+        return len({find(n) for n in nodes}) <= 1
+
+    def _set_autopilot(self, world, enable: bool) -> bool:
+        """Toggle autopilot safely; return the state actually applied.
+
+        On a disconnected road network the Traffic Manager crashes the server
+        (px!=0) the instant it is touched -- and that includes
+        ``set_autopilot(False)``, because *disabling* still looks the vehicle up
+        in the TM's (broken) in-memory road graph.  So on an unsafe map we do
+        NOT call ``set_autopilot`` at all, neither True nor False; the vehicle
+        simply stays in manual control.  Official maps (e.g. Town01) are always
+        a single connected component, so this guard never triggers there.
+        """
+        if self._tm_safe is None:
+            self._tm_safe = self._road_network_connected(world.player)
+        if not self._tm_safe:
+            if enable:
+                msg = ("Autopilot unavailable: this map's road network is split "
+                       "into disconnected parts (Traffic Manager unsupported).")
+                try:
+                    world.hud.notification(msg, seconds=5.0)
+                except Exception:  # noqa: BLE001
+                    pass
+                print("[autopilot] WARNING: " + msg)
+            return False  # never touch the TM on a disconnected map
+        world.player.set_autopilot(enable)
+        return enable
 
     # ------------------------------------------------------------------
     # Public API
@@ -185,8 +260,7 @@ class DualControl:
             elif self._control.manual_gear_shift and key == K_PERIOD:
                 self._control.gear += 1
             elif key == K_p:
-                self._autopilot_enabled = not self._autopilot_enabled
-                world.player.set_autopilot(self._autopilot_enabled)
+                self._autopilot_enabled = self._set_autopilot(world, not self._autopilot_enabled)
                 world.hud.notification("Autopilot %s" % ("On" if self._autopilot_enabled else "Off"))
         return False
 
